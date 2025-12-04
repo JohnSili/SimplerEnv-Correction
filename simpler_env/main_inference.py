@@ -77,6 +77,7 @@ if __name__ == "__main__":
             saved_model_path=args.ckpt_path,
             policy_setup=args.policy_setup,
             action_scale=args.action_scale,
+            action_ensemble_temp=args.action_ensemble_temp,
         )
     elif args.policy_model == "openpifast":
         assert args.ckpt_path is not None

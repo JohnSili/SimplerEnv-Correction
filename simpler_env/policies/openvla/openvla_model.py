@@ -1,4 +1,4 @@
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Dict, Any
 import os
 import matplotlib.pyplot as plt
 import numpy as np
@@ -59,10 +59,15 @@ class OpenVLAInference:
         self.task = None
         self.task_description = None
         self.num_image_history = 0
+        self.enable_enhanced_prompts = True  # Enable enhanced prompts by default
+        self.prompt_context_history = []  # Store context for prompt enhancement
+        self._last_prompt = None  # Track last prompt for debugging
 
     def reset(self, task_description: str) -> None:
         self.task_description = task_description
         self.num_image_history = 0
+        self.prompt_context_history = []  # Reset context history
+        self._last_prompt = None  # Reset prompt tracking
 
         self.sticky_action_is_on = False
         self.gripper_action_repeat = 0
@@ -76,6 +81,13 @@ class OpenVLAInference:
         Input:
             image: np.ndarray of shape (H, W, 3), uint8
             task_description: Optional[str], task description; if different from previous task description, policy state is reset
+            context: Optional[Dict[str, Any]], additional context for enhanced prompts:
+                - 'info': Dict with episode info (success metrics, states)
+                - 'timestep': int, current timestep
+                - 'previous_attempts': List[str], descriptions of previous attempts
+                - 'error_feedback': Optional[str], feedback about what went wrong
+                - 'manual_reset_count': int, number of manual resets
+                - 'eef_pos': Optional[np.ndarray], end-effector position
         Output:
             raw_action: dict; raw policy action output
             action: dict; processed action to be sent to the maniskill2 environment, with the following keys:
@@ -84,6 +96,16 @@ class OpenVLAInference:
                 - 'gripper': np.ndarray of shape (1,), gripper action
                 - 'terminate_episode': np.ndarray of shape (1,), 1 if episode should be terminated, 0 otherwise
         """
+        # Extract context from kwargs
+        context = kwargs.get('context', {})
+        
+        # Debug: check if context is being passed
+        if not context and self.enable_enhanced_prompts:
+            # Only warn once to avoid spam
+            if not hasattr(self, '_context_warning_shown'):
+                print("[warning] Enhanced prompts enabled but no context provided!")
+                self._context_warning_shown = True
+        
         if task_description is not None:
             if task_description != self.task_description:
                 self.reset(task_description)
@@ -92,9 +114,39 @@ class OpenVLAInference:
         image = self._resize_image(image)
 
         image: Image.Image = Image.fromarray(image)
-        prompt = task_description
+        
+        # Enhance prompt with context if enabled
+        if self.enable_enhanced_prompts and context:
+            prompt = self._format_enhanced_prompt(task_description, context)
+            # Always print when enhanced prompts are enabled (for debugging)
+            if prompt != task_description:
+                print(f"[enhanced-prompt] Step {context.get('timestep', '?')}: Original ({len(task_description)} chars): {task_description[:80]}...")
+                print(f"[enhanced-prompt] Step {context.get('timestep', '?')}: Enhanced ({len(prompt)} chars): {prompt[:150]}...")
+            # Store context in history for reference (keep only last 3 entries to avoid accumulation)
+            if context.get('error_feedback') or context.get('manual_reset_count', 0) > 0:
+                context_entry = {
+                    'timestep': context.get('timestep', 0),
+                    'context': context,
+                    'original_prompt': task_description,
+                    'enhanced_prompt': prompt
+                }
+                self.prompt_context_history.append(context_entry)
+                # Keep only last 3 entries to prevent history from growing too large
+                if len(self.prompt_context_history) > 3:
+                    self.prompt_context_history = self.prompt_context_history[-3:]
+        else:
+            prompt = task_description
 
         # predict action (7-dof; un-normalize for bridgev2)
+        # Debug: verify prompt is being used
+        if hasattr(self, '_last_prompt') and self._last_prompt is not None and self._last_prompt != prompt:
+            print(f"[prompt-change] Prompt changed at step {context.get('timestep', '?')}")
+            from_prompt_preview = self._last_prompt[:100] if len(self._last_prompt) > 100 else self._last_prompt
+            to_prompt_preview = prompt[:100] if len(prompt) > 100 else prompt
+            print(f"[prompt-change] From: {from_prompt_preview}...")
+            print(f"[prompt-change] To: {to_prompt_preview}...")
+        self._last_prompt = prompt
+        
         inputs = self.processor(prompt, image).to("cuda:0", dtype=torch.bfloat16)
         raw_actions = self.vla.predict_action(**inputs, unnorm_key=self.unnorm_key, do_sample=False)[None]
         # print(f"*** raw actions {raw_actions} ***")
@@ -147,6 +199,69 @@ class OpenVLAInference:
     def _resize_image(self, image: np.ndarray) -> np.ndarray:
         image = cv.resize(image, tuple(self.image_size), interpolation=cv.INTER_AREA)
         return image
+
+    def _format_enhanced_prompt(
+        self, base_task: str, context: Dict[str, Any]
+    ) -> str:
+        """
+        Format an enhanced prompt with context information.
+        Optimized to keep prompt concise and focused.
+        
+        Args:
+            base_task: Base task description
+            context: Context dictionary with additional information
+            
+        Returns:
+            Enhanced prompt string (max ~250 chars to avoid token limits)
+        """
+        # Priority order: base_task > error_feedback > critical_status > attempt_count
+        MAX_PROMPT_LENGTH = 250  # Conservative limit to avoid token issues
+        
+        parts = []
+        error_feedback = context.get('error_feedback')
+        manual_reset_count = context.get('manual_reset_count', 0)
+        info = context.get('info', {})
+        timestep = context.get('timestep', 0)
+        
+        # Always include base task (highest priority)
+        parts.append(base_task)
+        
+        # Add error feedback if available (second highest priority)
+        if error_feedback:
+            # Truncate feedback if too long
+            feedback_text = error_feedback[:100] if len(error_feedback) > 100 else error_feedback
+            parts.append(f"\nFEEDBACK: {feedback_text}")
+        
+        # Add only most critical status info (if space allows)
+        if isinstance(info, dict):
+            if info.get('moved_wrong_obj') is True:
+                parts.append("\nWARNING: Wrong object! Release and find correct one.")
+            elif info.get('moved_correct_obj') is True and info.get('src_on_target') is False:
+                parts.append("\nSTATUS: Object grasped. Move to target.")
+            elif info.get('is_src_obj_grasped') is False and manual_reset_count == 0:
+                parts.append("\nSTATUS: Not grasped. Move closer.")
+        
+        # Add attempt count only if > 1 (to save space)
+        if manual_reset_count > 1:
+            parts.append(f"\nAttempt #{manual_reset_count + 1}.")
+        
+        # Format final prompt
+        enhanced_prompt = " ".join(parts).strip()
+        
+        # If still too long, keep only base task + feedback
+        if len(enhanced_prompt) > MAX_PROMPT_LENGTH:
+            critical_parts = [base_task]
+            if error_feedback:
+                # Truncate feedback more aggressively
+                feedback_short = error_feedback[:80] if len(error_feedback) > 80 else error_feedback
+                critical_parts.append(f"\nFEEDBACK: {feedback_short}")
+            enhanced_prompt = " ".join(critical_parts).strip()
+        
+        # Log if prompt is getting long (for debugging)
+        if len(enhanced_prompt) > 200:
+            print(f"[prompt-warning] Prompt length: {len(enhanced_prompt)} chars (limit: {MAX_PROMPT_LENGTH})")
+        
+        return enhanced_prompt
 
     def visualize_epoch(
         self, predicted_raw_actions: Sequence[np.ndarray], images: Sequence[np.ndarray], save_path: str

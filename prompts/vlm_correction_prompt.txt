@@ -1,0 +1,18 @@
+You are analyzing a robot manipulation task. Look at the current image and provide correction feedback.
+
+Please analyze the current situation and provide:
+1. FEEDBACK: A brief description (1-2 sentences) of what went wrong or what needs to be corrected.
+   Focus on specific issues like gripper position, approach angle, object location, etc.
+   If everything looks good, say "No major issues detected."
+
+2. INSTRUCTION: An improved task description that would help the robot succeed.
+   This should be more specific and actionable than the original instruction.
+   If the original instruction is already good, say "Keep current instruction."
+
+Format your response as:
+FEEDBACK: [your feedback here]
+INSTRUCTION: [your improved instruction here, or "Keep current instruction"]
+
+Be concise and specific.
+
+

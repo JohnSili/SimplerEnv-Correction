@@ -7,7 +7,12 @@ from transformers import AutoModel, AutoProcessor
 from collections import deque
 from PIL import Image
 import torch
+import torch._dynamo
 import cv2 as cv
+
+# Configure torch.compile/dynamo to handle dynamic operations
+torch._dynamo.config.capture_dynamic_output_shape_ops = True
+torch._dynamo.config.suppress_errors = True
 
 from simpler_env.utils.action.action_ensemble import ActionEnsembler
 
@@ -63,6 +68,9 @@ class SpatialVLAInference:
         self.image_history = deque(maxlen=self.obs_horizon)
         self.exec_horizon = exec_horizon
 
+        # Action plan for executing predicted action sequence
+        self.action_plan = deque(maxlen=self.pred_action_horizon)
+
         self.sticky_action_is_on = False
         self.gripper_action_repeat = 0
         self.sticky_gripper_action = 0.0
@@ -80,9 +88,11 @@ class SpatialVLAInference:
 
         self.task = None
         self.task_description = None
+        self._debug_step = 0
 
     def reset(self, task_description: str) -> None:
         self.image_history.clear()
+        self.action_plan.clear()
         if self.action_ensemble:
             self.action_ensembler.reset()
         self.task_description = task_description
@@ -90,6 +100,7 @@ class SpatialVLAInference:
         self.gripper_action_repeat = 0
         self.sticky_gripper_action = 0.0
         self.previous_gripper_action = None
+        self._debug_step = 0
 
     def step(
         self, image: np.ndarray, task_description: Optional[str] = None, *args, **kwargs
@@ -118,25 +129,89 @@ class SpatialVLAInference:
 
         # predict action (7-dof; un-normalize for bridgev2)
         inputs = self.processor(images=images, text=prompt, unnorm_key=self.unnorm_key, return_tensors="pt", do_normalize=False)
-        with torch.no_grad():
-            if hasattr(self.processor, "action_tokenizer"):
-                generation_outputs = self.vla.predict_action(inputs)
-                raw_actions = self.processor.decode_actions(
-                    generation_outputs=generation_outputs,
-                    unnorm_key=self.unnorm_key,
-                )["actions"]
+        
+        # Convert BatchFeature to dict - processor returns BatchFeature with data dict
+        if hasattr(inputs, 'data'):
+            inputs = inputs.data
+        elif not isinstance(inputs, dict):
+            inputs = dict(inputs)
+        
+        # Ensure pixel_values is a tensor, not a list
+        # Processor may return pixel_values as a list when processing multiple images
+        if 'pixel_values' in inputs and isinstance(inputs['pixel_values'], list):
+            if len(inputs['pixel_values']) > 0:
+                if isinstance(inputs['pixel_values'][0], torch.Tensor):
+                    inputs['pixel_values'] = torch.stack(inputs['pixel_values'])
+                elif isinstance(inputs['pixel_values'][0], np.ndarray):
+                    inputs['pixel_values'] = torch.from_numpy(np.stack(inputs['pixel_values']))
+        
+        # Move all tensors to GPU
+        processed_inputs = {}
+        for key, value in inputs.items():
+            if isinstance(value, torch.Tensor):
+                processed_inputs[key] = value.cuda() if not value.is_cuda else value
+            elif isinstance(value, np.ndarray):
+                processed_inputs[key] = torch.from_numpy(value).cuda()
             else:
-                raw_actions = self.vla.predict_action(**inputs)["actions"]
+                processed_inputs[key] = value
+        inputs = processed_inputs
+        
+        # If action plan is empty, predict new action sequence
+        if not self.action_plan:
+            with torch.no_grad():
+                if hasattr(self.processor, "action_tokenizer"):
+                    generation_outputs = self.vla.predict_action(inputs)
+                    raw_actions = self.processor.decode_actions(
+                        generation_outputs=generation_outputs,
+                        unnorm_key=self.unnorm_key,
+                    )["actions"]
+                else:
+                    raw_actions = self.vla.predict_action(**inputs)["actions"]
+                    raw_actions = raw_actions.cpu().numpy()
+            
+            # Ensure raw_actions is numpy array with correct shape
+            if isinstance(raw_actions, torch.Tensor):
                 raw_actions = raw_actions.cpu().numpy()
-
-        if self.action_ensemble:
-            raw_actions = self.action_ensembler.ensemble_action(raw_actions)[None]
-
+            
+            # Debug: print raw actions shape and first few actions
+            if not hasattr(self, '_debug_step'):
+                self._debug_step = 0
+            if self._debug_step < 3:
+                print(f"\n🔍 DEBUG Step {self._debug_step}:")
+                print(f"  raw_actions shape: {raw_actions.shape}")
+                print(f"  raw_actions (first 2):")
+                for i, action in enumerate(raw_actions[:2]):
+                    print(f"    [{i}] world_vector={action[:3]}, rotation={action[3:6]}, gripper={action[6]}")
+                self._debug_step += 1
+            
+            # raw_actions shape: (action_chunk_size, 7) for action_chunk_size=4
+            # Apply action ensemble to first action only (as in original implementation)
+            # The ensemble averages over previous predictions for the same timestep
+            if self.action_ensemble and raw_actions.shape[0] > 0:
+                # Apply ensemble only to the first action in the chunk
+                # This matches the original GitHub implementation pattern
+                ensemble_first_action = self.action_ensembler.ensemble_action(raw_actions[0])
+                raw_actions[0] = ensemble_first_action
+            
+            # Add actions to plan (execute exec_horizon actions from predicted sequence)
+            actions_to_add = raw_actions[:self.exec_horizon]
+            if hasattr(self, '_debug_step') and self._debug_step < 3:
+                print(f"DEBUG: Adding {len(actions_to_add)} actions to plan")
+                print(f"DEBUG: Actions to add:\n{actions_to_add}")
+            self.action_plan.extend(actions_to_add)
+        
+        # Get next action from plan
+        raw_actions_current = self.action_plan.popleft()
+        
+        # Debug: check action plan state
+        if hasattr(self, '_debug_step') and self._debug_step < 3:
+            print(f"DEBUG: Action plan length: {len(self.action_plan)}, current action: {raw_actions_current[:3]}")
+        
         raw_action = {
-            "world_vector": np.array(raw_actions[0, :3]),
-            "rotation_delta": np.array(raw_actions[0, 3:6]),
+            "world_vector": np.array(raw_actions_current[:3]),
+            "rotation_delta": np.array(raw_actions_current[3:6]),
             "open_gripper": np.array(
-                raw_actions[0, 6:7]
+                raw_actions_current[6:7]
             ),  # range [0, 1]; 1 = open; 0 = close
         }
 

@@ -112,6 +112,10 @@ def get_args():
     parser.add_argument("--logging-dir", type=str, default="./results")
     parser.add_argument("--tf-memory-limit", type=int, default=3072, help="Tensorflow memory limit")
     parser.add_argument("--octo-init-rng", type=int, default=0, help="Octo init rng seed")
+    parser.add_argument("--manual-reset-interval", type=int, default=None, help="Step interval after which the manipulator is reset to its initial pose without rebuilding the environment; set to 0 to disable.")
+    parser.add_argument("--manual-reset-limit", type=int, default=None, help="Maximum number of manual resets per episode (after which the episode terminates). Set 0 to disable.")
+    parser.add_argument("--auto-feedback", type=str, default=None, help="Automatic feedback to use instead of manual input. Can be a string or path to JSON file with feedback per reset step.")
+    parser.add_argument("--auto-instruction", type=str, default=None, help="Automatic instruction to use instead of manual input.")
 
     args = parser.parse_args()
 
@@ -134,4 +138,8 @@ def get_args():
         else:
             args.additional_env_save_tags = args.additional_env_save_tags + f"_obs_camera_{args.obs_camera_name}"
 
+    if args.manual_reset_interval == 0:
+        args.manual_reset_interval = None
+    if getattr(args, 'manual_reset_limit', None) == 0:
+        args.manual_reset_limit = None
     return args
