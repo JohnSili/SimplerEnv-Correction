@@ -1,0 +1,35 @@
+version: '3.8'
+
+services:
+  simplerenv-openvla:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.openvla
+    image: simplerenv-openvla:latest
+    container_name: simplerenv-openvla
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - CUDA_VISIBLE_DEVICES=0
+      - MUJOCO_GL=egl
+      - TOKENIZERS_PARALLELISM=false
+    volumes:
+      # Mount project directory
+      - ../:/workspace/SimplerEnv-OpenVLA
+      # Mount checkpoints directory (if you have OpenVLA checkpoints)
+      - ./checkpoints:/workspace/SimplerEnv-OpenVLA/checkpoints
+      - ./openvla:/workspace/SimplerEnv-OpenVLA/openvla
+      # Mount results directory
+      - ./results:/workspace/SimplerEnv-OpenVLA/results
+    working_dir: /workspace/SimplerEnv-OpenVLA
+    stdin_open: true
+    tty: true
+    shm_size: '8gb'
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+

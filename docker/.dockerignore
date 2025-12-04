@@ -1,0 +1,66 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+ENV/
+env/
+
+# Results and outputs
+results*/
+*.mp4
+*.avi
+*.png
+*.jpg
+*.jpeg
+*.json
+!requirements*.txt
+!setup.py
+!pyproject.toml
+
+# Git
+.git/
+.gitignore
+.gitmodules
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Docker
+docker/
+*.dockerfile
+docker-compose*.yml
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Logs
+*.log
+logs/
+
+# Checkpoints and models (will be mounted as volumes)
+checkpoints/
+openvla/
+*.ckpt
+*.pth
+*.pt
+*.h5
+*.pb
+
+# Temporary files
+*.tmp
+*.temp
+.DS_Store
+Thumbs.db
+
